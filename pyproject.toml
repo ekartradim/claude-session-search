@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-session-search"
+version = "0.1.0"
+description = "A local SQLite FTS5 index over Claude Code session logs, so an agent can find what an earlier session decided"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Radim Ekart" }]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+claude-session-search = "session_search:main"
+
+[tool.setuptools]
+# The command and the skill are the same file; the skill folder must work when copied alone.
+package-dir = { "" = "skills/session-search" }
+py-modules = ["session_search"]
