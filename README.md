@@ -33,7 +33,7 @@ The repository can create a throwaway home folder with three invented sessions, 
 ```sh
 cd claude-session-search
 python3 examples/demo_home.py /tmp/demo
-alias demo='env -u CLAUDE_CONFIG_DIR HOME=/tmp/demo python3 skills/session-search/session_search.py'
+alias demo='env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_SESSION_ID HOME=/tmp/demo python3 skills/session-search/session_search.py'
 demo search webhook retries
 ```
 
