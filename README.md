@@ -100,17 +100,17 @@ If you work for several clients, a search in one client's project should not bri
 ```
 
 - Each scope gets its own index file. Everything not listed is in the scope `general`. Without a config file, everything is.
-- A call from inside a scope's folder searches only that scope and refuses any other.
+- A call from inside a scope's folder searches only that scope and refuses any other. The same holds for a Claude Code session that was started there and has since moved to another folder, and for one started elsewhere that works there now. If those are two different scopes, nothing is opened.
 - A call from anywhere else searches `general`. To search a scope from there, name it: `claude-session-search --scope acme search webhook`.
 - Folders under `ignore` are not indexed at all.
 - After you change the file, the next call in each scope moves the sessions. You do not have to rebuild anything.
-- A mistake in the file stops the run, because a silently ignored scope would mix the sessions.
+- Folders must be absolute or start with `~/`. A mistake in the file stops the run, because a silently ignored scope would mix the sessions. So does a folder that does not exist and has no logs.
 
 In the demo above, one of the three sessions belongs to the scope `acme`. That is why the search found two sessions and its last line says `not searched: acme`.
 
 ## How it works
 
-1. Every call lists `~/.claude/projects/*/*.jsonl` (or the same under `CLAUDE_CONFIG_DIR`) and picks the logs of one scope by folder name.
+1. Every call lists `~/.claude/projects/*/*.jsonl` (or the same under `CLAUDE_CONFIG_DIR`) and picks the logs of one scope. It compares the working folder written in the log with your configured folders, because the name of a log folder is ambiguous: `acme-tools` and `acme/tools` look the same in it.
 2. For each log it compares the file size with the number of bytes already indexed and reads only the rest. A half-written last line waits for the next call. Logs that were deleted disappear from the index too. The refresh holds a database lock, so several agents can search at the same time.
 3. From each record it keeps the text you typed, the text Claude wrote and the session title. It drops tool calls and results, images, thinking, compaction summaries, and the reminders that Claude Code injects into messages.
 4. Terms are matched per message but scored per session, because the words of one topic are usually spread over several messages. A term that few sessions contain weighs more.
@@ -125,9 +125,10 @@ The index is in `~/.cache/claude-session-search/`, readable only by you. You can
 - Claude Code deletes old logs, by default after 30 days, and the index follows. Raise `cleanupPeriodDays` in Claude Code's `settings.json` if you want a longer memory.
 - The log format is internal to Claude Code and can change in any release. This version was checked against Claude Code 2.1.358.
 - Search is by words, not by meaning. It does not find a synonym.
-- Scopes prevent accidents. They are not access control: an agent that can read your home folder can still read the logs directly.
+- Scopes prevent accidents. They are not a security boundary: an agent that can read your home folder can read the logs and the index files directly, change the config file, or unset the variable described below. From outside every scope, any scope can be opened by name.
+- To know where a session was started, the tool relies on `CLAUDE_CODE_SESSION_ID`, which Claude Code 2.1.358 sets for the commands it runs. In a shell without it, only the current folder counts. If it is set but the session has no log, a setup with scopes refuses to search.
 - A session belongs to the folder it was started in, even if it later worked elsewhere.
-- Claude Code replaces every character other than a letter or a digit in a folder name with `-`, so `~/work/acme` and `~/work/acme-tools` cannot be told apart reliably. A scope for the first also takes the second, unless the second has its own scope.
+- A log copied from another machine names folders that do not exist here. It goes to a scope only if its log folder name is exactly that of a scope's folder. If it only might belong to one, it is left out and the output says how many were.
 - Subagent logs are not indexed. What a subagent reported is found only as far as the main conversation repeats it.
 
 ## Tests

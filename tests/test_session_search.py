@@ -30,7 +30,7 @@ class SessionSearchTest(unittest.TestCase):
         return project_log_folder(self.home, project) / f"{session_id}.jsonl"
 
     def write(self, project, session_id, *records):
-        return append(self.log(project, session_id), records)
+        return append(self.log(project, session_id), records, cwd=project)
 
     def configure(self, settings):
         file = self.home / ".config/claude-session-search/config.json"
@@ -288,6 +288,83 @@ class ScopeTest(SessionSearchTest):
         for settings, reason in mistakes.items():
             self.configure(settings)
             self.assertRefused(self.run_tool("search", "pelican"), reason)
+
+    def test_folders_with_the_same_encoded_name_stay_apart(self):
+        nested, dashed = self.home / "work/acme/tools", self.home / "work/acme-tools"
+        nested.mkdir()
+        dashed.mkdir()
+        self.assertEqual(self.log(nested, "x").parent, self.log(dashed, "x").parent)
+        self.write(nested, "44444444-nested", message("user", "flamingo nested", "2027-01-02T10:00:00Z"))
+        self.write(dashed, "55555555-dashed", message("user", "flamingo dashed", "2027-01-02T10:00:00Z"))
+        general, acme = self.find("flamingo"), self.find("flamingo", cwd=self.acme)
+        self.assertIn("1 sessions match", general)
+        self.assertIn("flamingo] dashed", general)
+        self.assertIn("1 sessions match", acme)
+        self.assertIn("flamingo] nested", acme)
+        self.assertIn("flamingo] dashed", self.find("flamingo", cwd=dashed))
+
+    def test_a_log_keeps_the_scope_it_was_started_in(self):
+        append(self.acme_log, [message("user", "flamingo", "2027-01-02T11:00:00Z")], cwd=self.shop)
+        self.assertIn("0 sessions match", self.find("flamingo"))
+        self.assertIn("1 sessions match", self.find("flamingo", cwd=self.acme))
+
+    def test_a_copied_log_counts_only_when_its_folder_name_is_exact(self):
+        elsewhere = "D:/other-machine"
+        append(self.log(self.acme, "66666666-exact"),
+               [message("user", "flamingo exact", "2027-01-02T10:00:00Z")], cwd=elsewhere)
+        append(self.log(self.home / "work/acme-tools", "77777777-unclear"),
+               [message("user", "flamingo unclear", "2027-01-02T10:00:00Z")], cwd=elsewhere)
+        general = self.run_tool("search", "flamingo")
+        self.assertIn("0 sessions match", general.stdout)
+        self.assertIn("1 logs left out", general.stderr)
+        acme = self.find("flamingo", cwd=self.acme)
+        self.assertIn("1 sessions match", acme)
+        self.assertIn("flamingo] exact", acme)
+
+    def test_a_cd_does_not_open_another_scope(self):
+        # The session was started inside acme and moved out.
+        result = self.run_tool("search", "pelican", cwd=self.shop, session_id=ACME_ID)
+        self.assertIn("scope: acme", result.stderr)
+        self.assertNotIn("in the shop", result.stdout)
+        for command in (("search", "pelican"), ("show", "1111"), ("raw", "pelican")):
+            self.assertRefused(self.run_tool("--scope", "general", *command, cwd=self.shop, session_id=ACME_ID),
+                               "stay closed here")
+        # And the other way: started outside, now working in acme.
+        self.assertRefused(self.run_tool("--scope", "general", "search", "pelican", cwd=self.acme, session_id=SHOP_ID),
+                           "stay closed here")
+
+    def test_a_session_between_two_scopes_opens_nothing(self):
+        self.configure({"scopes": {"acme": ["~/work/acme"], "blog": ["~/work/blog"]}})
+        self.assertRefused(self.run_tool("search", "pelican", cwd=self.blog, session_id=ACME_ID), "nothing is opened")
+
+    def test_a_session_without_a_log_opens_nothing_once_there_are_scopes(self):
+        self.assertRefused(self.run_tool("search", "pelican", session_id="unknown"), "nothing is opened")
+        self.configure({})
+        self.assertIn("2 sessions match", self.find("pelican", session_id="unknown"))
+
+    def test_a_folder_that_cannot_be_right_stops_the_run(self):
+        for key in ({"scopes": {"acme": ["%s"]}}, {"ignore": ["%s"]}):
+            for folder, reason in (("work/acme", "must be an absolute path"), ("~/work/acmee", "does not exist")):
+                self.configure(json.dumps(key) % folder)
+                self.assertRefused(self.run_tool("search", "pelican"), reason)
+
+    def test_a_deleted_folder_keeps_its_scope_while_it_has_logs(self):
+        self.acme.rmdir()
+        self.assertIn("1 sessions match", self.find("pelican"))
+        self.assertIn("at acme", self.run_tool("--scope", "acme", "search", "pelican").stdout)
+
+    def test_one_folder_cannot_be_in_two_scopes(self):
+        self.configure({"scopes": {"acme": ["~/work/acme"], "other": ["~/work/../work/acme"]}})
+        self.assertRefused(self.run_tool("search", "pelican"), "is in two scopes")
+
+    def test_a_differently_cased_path_stays_in_the_scope(self):
+        # As logged on a file system that ignores case; here the folder is gone, so nobody can say.
+        cased = self.home / "work/ACME/api"
+        append(self.log(cased, "88888888-cased"), [message("user", "flamingo", "2027-01-02T10:00:00Z")], cwd=cased)
+        if (self.home / "work/ACME").exists():
+            self.assertTrue((self.home / "work/ACME").samefile(self.acme))
+        self.assertIn("0 sessions match", self.find("flamingo"))
+        self.assertIn("1 sessions match", self.find("flamingo", cwd=self.acme))
 
 
 if __name__ == "__main__":

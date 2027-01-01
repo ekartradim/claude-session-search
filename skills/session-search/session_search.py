@@ -28,6 +28,7 @@ INDEX_DIR = Path.home() / ".cache/claude-session-search"
 CONFIG_FILE = Path.home() / ".config/claude-session-search/config.json"
 CONFIG_KEYS = {"scopes", "ignore"}
 GENERAL_SCOPE = "general"
+MAX_ENCODED_LENGTH = 200
 SCOPE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 INJECTED_BLOCK = re.compile(r"<(system-reminder|task-notification|local-command-\w+)\b.*?</\1>", re.S)
 CPU_NICENESS = 10
@@ -49,19 +50,67 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(
 
 
 def encode_path(path):
-    """Claude Code names a project's log folder by replacing non-alphanumerics with '-'."""
-    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+    """The name Claude Code gives a project's log folder: every non-alphanumeric becomes '-'.
+
+    Different folders can get the same name (a/b-c and a/b/c), so a name can rule a folder out
+    but never prove it. JavaScript counts a character beyond U+FFFF as two.
+    """
+    return re.sub(r"[^A-Za-z0-9]", lambda m: "--" if m[0] > "\uffff" else "-",
+                  unicodedata.normalize("NFC", str(path)))
 
 
-def is_inside(encoded_path, encoded_folder):
-    return encoded_path == encoded_folder or encoded_path.startswith(encoded_folder + "-")
+def may_be_inside(log_folder_name, folder):
+    encoded = encode_path(folder).casefold()
+    name = log_folder_name.casefold()
+    if len(encoded) > MAX_ENCODED_LENGTH:  # Claude Code cuts such a name and appends a hash
+        return name.startswith(encoded[:MAX_ENCODED_LENGTH])
+    return name == encoded or name.startswith(encoded.rstrip("-") + "-")
 
 
-class Config:
+def is_inside(path, folder):
+    def comparable(p):
+        return unicodedata.normalize("NFC", str(p)).casefold()
+
+    for ancestor in (path, *path.parents):
+        if ancestor == folder:
+            return True
+        if comparable(ancestor) == comparable(folder):
+            try:
+                return ancestor.samefile(folder)
+            except OSError:  # one is gone, so nobody can say; keep it out of the general scope
+                return True
+    return False
+
+
+def start_folder(log):
+    """The real folder a session was started in, or None when its log does not say.
+
+    The working folder can change during a session, and a log copied from another machine names
+    folders of that machine. Only a path that encodes to the log's own folder name counts.
+    """
+    with log.open("rb") as lines:
+        for line in lines:
+            if b'"cwd"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            cwd = record.get("cwd") if isinstance(record, dict) else None
+            if not isinstance(cwd, str):
+                continue
+            encoded = encode_path(cwd)
+            if encoded == log.parent.name or (len(encoded) > MAX_ENCODED_LENGTH and
+                                              log.parent.name.startswith(encoded[:MAX_ENCODED_LENGTH])):
+                return Path(cwd)
+    return None
+
+
+class Scopes:
     """Which folders belong to which scope, and which are not indexed at all.
 
     A mistake here would silently put separated work into the general index, so anything
-    unexpected in the file stops the run.
+    unexpected in the config file stops the run.
     """
 
     def __init__(self, file):
@@ -73,32 +122,88 @@ class Config:
                 sys.exit(f"{file} is not valid JSON: {error}")
             if not isinstance(settings, dict) or settings.keys() - CONFIG_KEYS:
                 sys.exit(f"{file}: expected an object with only these keys: {', '.join(sorted(CONFIG_KEYS))}")
-
-        def encoded_folders(folders, key):
-            if not isinstance(folders, list) or not all(isinstance(f, str) and f for f in folders):
-                sys.exit(f"{file}: {key} must be a list of folder paths")
-            return [encode_path(Path(f).expanduser().resolve()) for f in folders]
-
         scopes = settings.get("scopes", {})
         if not isinstance(scopes, dict):
             sys.exit(f"{file}: scopes must map a scope name to a list of folder paths")
         for name in scopes:
             if name == GENERAL_SCOPE or not SCOPE_NAME.fullmatch(name):
                 sys.exit(f"{file}: {name!r} cannot be a scope name")
-        self.scope_folders = {name: encoded_folders(folders, name) for name, folders in scopes.items()}
-        self.ignored_folders = encoded_folders(settings.get("ignore", []), "ignore")
 
-    def scope_of(self, encoded_path):
+        def real_folders(folders, key):
+            if not isinstance(folders, list) or not all(isinstance(f, str) and f for f in folders):
+                sys.exit(f"{file}: {key} must be a list of folder paths")
+            for folder in folders:
+                if not Path(folder).expanduser().is_absolute():
+                    sys.exit(f"{file}: {folder!r} must be an absolute path or start with ~/")
+            return [Path(f).expanduser().resolve() for f in folders]
+
+        self.file = file
+        self.names = list(scopes)
+        self.scoped = [(folder, name) for name, folders in scopes.items() for folder in real_folders(folders, name)]
+        self.ignored = real_folders(settings.get("ignore", []), "ignore")
+        owners = {}
+        for folder, name in self.scoped:
+            if owners.setdefault(folder, name) != name:
+                sys.exit(f"{file}: {folder} is in two scopes, {owners[folder]} and {name}")
+
+    def scope_of_folder(self, path):
         # The longest folder wins, so a scope may sit inside another scope's folder.
-        matches = [(len(folder), name) for name, folders in self.scope_folders.items()
-                   for folder in folders if is_inside(encoded_path, folder)]
+        matches = [(len(folder.parts), name) for folder, name in self.scoped if is_inside(path, folder)]
         return max(matches)[1] if matches else GENERAL_SCOPE
 
-    def session_files(self, scope):
+    def place_logs(self):
+        """Map every session log to (scope, is_ignored). The scope is None when it cannot be known."""
+        places = {}
+        folders_with_logs = set()
         # One level deep on purpose: subagent logs sit deeper and only repeat their parent's work.
-        return [p for p in PROJECTS_DIR.glob("*/*.jsonl")
-                if self.scope_of(p.parent.name) == scope
-                and not any(is_inside(p.parent.name, folder) for folder in self.ignored_folders)]
+        for log in PROJECTS_DIR.glob("*/*.jsonl"):
+            name = log.parent.name
+            candidates = [f for f in (*(folder for folder, _ in self.scoped), *self.ignored) if may_be_inside(name, f)]
+            if not candidates:
+                places[log] = (GENERAL_SCOPE, False)
+                continue
+            try:
+                start = start_folder(log)
+            except OSError as error:
+                print(f"skipped {log}: {error}", file=sys.stderr)
+                places[log] = (None, False)
+                continue
+            if start:
+                inside = [f for f in candidates if is_inside(start, f)]
+                places[log] = (self.scope_of_folder(start), any(f in self.ignored for f in inside))
+            else:
+                inside = [f for f in candidates if encode_path(f).casefold() == name.casefold()]
+                # Two configured folders with this same name would make it a guess.
+                certain = len(set(inside)) == 1
+                places[log] = (self.scope_of_folder(inside[0]) if certain else None,
+                               certain and inside[0] in self.ignored)
+            folders_with_logs.update(inside)
+        for folder in (*(folder for folder, _ in self.scoped), *self.ignored):
+            if folder not in folders_with_logs and not folder.exists():
+                sys.exit(f"{self.file}: {folder} does not exist and no session was started in it. "
+                         "Correct the path or remove it")
+        unknown = sum(scope is None for scope, _ in places.values())
+        if unknown:
+            print(f"{unknown} logs left out: cannot tell which scope they belong to", file=sys.stderr)
+        return places
+
+    def required_here(self, places):
+        """The one scope this call is bound to, or None when it may choose.
+
+        The current folder alone is not enough: an agent changes it with a plain cd. Claude Code
+        gives its commands the session id, and the session's log tells where it was started.
+        """
+        bound_to = {self.scope_of_folder(Path.cwd())}
+        session_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        if self.names and session_id:
+            origins = {scope for log, (scope, _) in places.items() if log.stem == session_id}
+            if not origins or None in origins:
+                sys.exit("cannot tell which scope this Claude Code session belongs to, so nothing is opened")
+            bound_to |= origins
+        bound_to.discard(GENERAL_SCOPE)
+        if len(bound_to) > 1:
+            sys.exit("this session was started in one scope and now works in another: nothing is opened")
+        return bound_to.pop() if bound_to else None
 
 
 def message_text(record):
@@ -179,7 +284,7 @@ def update_index(db, files):
     db.commit()
 
 
-def open_index(config, scope):
+def open_index(scope, files):
     INDEX_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     index_path = INDEX_DIR / f"{scope}.db"
     if not index_path.exists():
@@ -187,7 +292,7 @@ def open_index(config, scope):
         index_path.touch(mode=0o600)
     db = sqlite3.connect(index_path, timeout=LOCK_TIMEOUT_SECONDS)
     db.executescript(SCHEMA)
-    update_index(db, config.session_files(scope))
+    update_index(db, files)
     return db
 
 
@@ -302,9 +407,8 @@ def raw(files, args):
 
 
 def run():
-    config = Config(CONFIG_FILE)
     parser = argparse.ArgumentParser(prog="claude-session-search", description=__doc__.splitlines()[0])
-    parser.add_argument("--scope", help="search this scope only (default: the scope of the current folder)")
+    parser.add_argument("--scope", help="search this scope only (default: the scope of this session and folder)")
     commands = parser.add_subparsers(dest="command", required=True)
     find = commands.add_parser("search", help="rank sessions by terms; quote a phrase to match it exactly")
     find.add_argument("terms", nargs="+")
@@ -320,23 +424,25 @@ def run():
     exact.add_argument("text")
     args = parser.parse_args()
 
-    working_scope = config.scope_of(encode_path(os.getcwd()))
-    inside_a_scope = working_scope != GENERAL_SCOPE
-    if inside_a_scope and args.scope not in (None, working_scope):
-        sys.exit(f"working in scope {working_scope}: other sessions stay closed here")
-    if args.scope not in (None, GENERAL_SCOPE, *config.scope_folders):
-        sys.exit(f"no scope {args.scope!r}, known scopes: {', '.join((GENERAL_SCOPE, *config.scope_folders))}")
-    scope = args.scope or working_scope
+    scopes = Scopes(CONFIG_FILE)
+    places = scopes.place_logs()
+    required_scope = scopes.required_here(places)
+    if required_scope and args.scope not in (None, required_scope):
+        sys.exit(f"working in scope {required_scope}: other sessions stay closed here")
+    if args.scope not in (None, GENERAL_SCOPE, *scopes.names):
+        sys.exit(f"no scope {args.scope!r}, known scopes: {', '.join((GENERAL_SCOPE, *scopes.names))}")
+    scope = args.scope or required_scope or GENERAL_SCOPE
+    files = [log for log, (log_scope, is_ignored) in places.items() if log_scope == scope and not is_ignored]
     os.nice(CPU_NICENESS)
     started = time.monotonic()
     if args.command == "raw":
-        raw(config.session_files(scope), args)
+        raw(files, args)
     else:
-        db = open_index(config, scope)
+        db = open_index(scope, files)
         search(db, args) if args.command == "search" else show(db, args)
-    unsearched = [s for s in (GENERAL_SCOPE, *config.scope_folders) if s != scope]
+    unsearched = [s for s in (GENERAL_SCOPE, *scopes.names) if s != scope]
     # Inside a scope even the names of the others stay out of the output.
-    note = "" if not unsearched else " (other scopes closed)" if inside_a_scope else f" (not searched: {', '.join(unsearched)})"
+    note = "" if not unsearched else " (other scopes closed)" if required_scope else f" (not searched: {', '.join(unsearched)})"
     sys.stdout.flush()  # so that the scope line stays last when both streams share a pipe
     print(f"\nscope: {scope}{note}, {time.monotonic() - started:.1f} s", file=sys.stderr)
 

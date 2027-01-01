@@ -34,8 +34,10 @@ def typed_title(text):
     return {"type": "custom-title", "customTitle": text}
 
 
-def append(log, records):
+def append(log, records, cwd=None):
+    """Adds records to a log. Claude Code writes the working folder into every message record."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", encoding="utf-8") as file:
-        file.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+        file.writelines(json.dumps({**r, "cwd": str(cwd)} if cwd and "timestamp" in r else r, ensure_ascii=False) + "\n"
+                        for r in records)
     return log

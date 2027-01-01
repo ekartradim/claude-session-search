@@ -37,7 +37,7 @@ SESSIONS = {
 }
 for (project, session_id), records in SESSIONS.items():
     (home / project).mkdir(parents=True)
-    append(project_log_folder(home, home / project) / f"{session_id}.jsonl", records)
+    append(project_log_folder(home, home / project) / f"{session_id}.jsonl", records, cwd=home / project)
 
 config = home / ".config/claude-session-search/config.json"
 config.parent.mkdir(parents=True)
